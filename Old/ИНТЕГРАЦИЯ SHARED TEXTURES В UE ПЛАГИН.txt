@@ -1,0 +1,816 @@
+ИНТЕГРАЦИЯ SHARED TEXTURES В UE ПЛАГИН
+АРХИТЕКТУРА ИМПОРТА ТЕКСТУР В UE
+text
+CEF_RenderService.exe (отдельный процесс)
+    ↓ D3D11 Shared Texture HANDLE
+    ↓ IPC (Named Pipes)
+UE5.7 Plugin (в процессе UE)
+    ↓ OpenSharedResource() → ID3D11Texture2D
+    ↓ Create UTexture2D/FTexture2DResource
+    ↓ Отображение в Material/UMG
+ШАГ 1: СОЗДАНИЕ UE ПЛАГИНА
+Структура плагина:
+text
+Plugins/
+└── CEFRemoteRenderer/
+    ├── Resources/
+    ├── Source/
+    │   ├── CEFRemoteRenderer/
+    │   │   ├── Private/
+    │   │   │   ├── CEFTextureImporter.cpp
+    │   │   │   ├── CEFIPCClient.cpp
+    │   │   │   ├── CEFBrowserManager.cpp
+    │   │   │   └── CEFRemoteRenderer.cpp
+    │   │   └── Public/
+    │   │       ├── CEFTextureImporter.h
+    │   │       ├── CEFIPCClient.h
+    │   │       ├── CEFBrowserManager.h
+    │   │       └── CEFRemoteRenderer.h
+    │   └── CEFRemoteRenderer.Build.cs
+    └── CEFRemoteRenderer.uplugin
+CEFRemoteRenderer.Build.cs:
+csharp
+using UnrealBuildTool;
+
+public class CEFRemoteRenderer : ModuleRules
+{
+    public CEFRemoteRenderer(ReadOnlyTargetRules Target) : base(Target)
+    {
+        PCHUsage = ModuleRules.PCHUsageMode.UseExplicitOrSharedPCHs;
+        
+        // Указываем зависимости UE
+        PublicDependencyModuleNames.AddRange(
+            new string[]
+            {
+                "Core",
+                "CoreUObject",
+                "Engine",
+                "Slate",
+                "SlateCore",
+                "RenderCore",
+                "RHI",
+                "D3D11RHI",      // Для работы с D3D11
+                "InputCore",
+                "UMG",
+                "ImageWrapper"
+            }
+        );
+        
+        // Для Editor плагина
+        if (Target.bBuildEditor)
+        {
+            PublicDependencyModuleNames.AddRange(
+                new string[]
+                {
+                    "UnrealEd",
+                    "EditorStyle"
+                }
+            );
+        }
+        
+        // Добавляем Windows зависимости
+        if (Target.Platform == UnrealTargetPlatform.Win64)
+        {
+            PublicDefinitions.Add("WITH_WINDOWS_D3D11=1");
+            
+            // Windows библиотеки
+            PublicSystemLibraries.AddRange(
+                new string[]
+                {
+                    "d3d11.lib",
+                    "dxgi.lib",
+                    "d3dcompiler.lib",
+                    "winmm.lib",
+                    "user32.lib",
+                    "advapi32.lib",
+                    "ole32.lib",
+                    "shell32.lib"
+                }
+            );
+        }
+        
+        // Включаем RTTI для IPC
+        bUseRTTI = true;
+        bEnableExceptions = true;
+    }
+}
+ШАГ 2: КЛАСС ДЛЯ ИМПОРТА SHARED TEXTURES
+CEFTextureImporter.h:
+cpp
+#pragma once
+
+#include "CoreMinimal.h"
+#include "RHI.h"
+#include "RHIResources.h"
+#include "D3D11Resources.h"
+#include "TextureResource.h"
+
+// Структура для передачи информации о текстуре
+struct FCEFTextureInfo
+{
+    void* SharedHandle;      // HANDLE из CEF процесса
+    int32 Width;             // Ширина текстуры
+    int32 Height;            // Высота текстуры
+    EPixelFormat Format;     // Формат пикселей
+    uint64 FrameId;          // Идентификатор кадра
+    bool bHasAlpha;          // Есть альфа-канал
+    bool bIsSRGB;            // SRGB пространство
+};
+
+// Класс для импорта shared D3D11 текстур
+class FCEFTextureImporter
+{
+public:
+    FCEFTextureImporter();
+    ~FCEFTextureImporter();
+    
+    // Импортировать shared texture из CEF процесса
+    UTexture2D* ImportSharedTexture(const FCEFTextureInfo& TextureInfo);
+    
+    // Обновить существующую текстуру
+    bool UpdateSharedTexture(UTexture2D* Texture, const FCEFTextureInfo& TextureInfo);
+    
+    // Освободить ресурсы
+    void ReleaseTexture(UTexture2D* Texture);
+    
+    // Проверить доступность D3D11 shared resources
+    static bool IsSupported();
+    
+private:
+    // Создать RHI texture из shared handle
+    FRHITexture2D* CreateRHITextureFromSharedHandle(const FCEFTextureInfo& TextureInfo);
+    
+    // Создать UTexture2D из RHI texture
+    UTexture2D* CreateUTextureFromRHITexture(FRHITexture2D* RHITexture, 
+                                            const FCEFTextureInfo& TextureInfo);
+    
+    // Конвертировать формат пикселей
+    static EPixelFormat ConvertPixelFormat(DXGI_FORMAT DxgiFormat);
+    
+    // Кэш текстур по handle
+    TMap<void*, TWeakObjectPtr<UTexture2D>> TextureCache;
+    
+    // D3D11 device (берём из RHI)
+    TRefCountPtr<ID3D11Device> D3D11Device;
+    TRefCountPtr<ID3D11DeviceContext> D3D11Context;
+    
+    // Синхронизация
+    FCriticalSection TextureCacheCriticalSection;
+};
+CEFTextureImporter.cpp:
+cpp
+#include "CEFTextureImporter.h"
+#include "Engine/Texture2D.h"
+#include "RenderingThread.h"
+#include "RenderUtils.h"
+
+FCEFTextureImporter::FCEFTextureImporter()
+{
+    // Получаем D3D11 device из RHI
+    FD3D11DynamicRHI* D3D11RHI = static_cast<FD3D11DynamicRHI*>(GDynamicRHI);
+    if (D3D11RHI)
+    {
+        D3D11Device = D3D11RHI->GetDevice();
+        D3D11Context = D3D11RHI->GetDeviceContext();
+    }
+}
+
+FCEFTextureImporter::~FCEFTextureImporter()
+{
+    // Очищаем кэш
+    TextureCache.Empty();
+}
+
+bool FCEFTextureImporter::IsSupported()
+{
+    // Проверяем поддержку D3D11 shared textures
+    return D3D11Device.IsValid() && 
+           GRHISupportsSharedTextures && 
+           GRHISupportsAsyncTextureCreation;
+}
+
+FRHITexture2D* FCEFTextureImporter::CreateRHITextureFromSharedHandle(const FCEFTextureInfo& TextureInfo)
+{
+    if (!D3D11Device.IsValid() || !TextureInfo.SharedHandle)
+    {
+        return nullptr;
+    }
+    
+    // Конвертируем HANDLE в ID3D11Resource
+    TRefCountPtr<ID3D11Resource> SharedResource;
+    HRESULT Result = D3D11Device->OpenSharedResource(
+        TextureInfo.SharedHandle, 
+        __uuidof(ID3D11Resource), 
+        (void**)SharedResource.GetInitReference()
+    );
+    
+    if (FAILED(Result) || !SharedResource.IsValid())
+    {
+        UE_LOG(LogTemp, Error, TEXT("Failed to open shared resource: 0x%08X"), Result);
+        return nullptr;
+    }
+    
+    // Проверяем что это текстура 2D
+    TRefCountPtr<ID3D11Texture2D> SharedTexture2D;
+    Result = SharedResource->QueryInterface(__uuidof(ID3D11Texture2D), 
+                                           (void**)SharedTexture2D.GetInitReference());
+    
+    if (FAILED(Result))
+    {
+        UE_LOG(LogTemp, Error, TEXT("Shared resource is not a Texture2D"));
+        return nullptr;
+    }
+    
+    // Получаем описание текстуры
+    D3D11_TEXTURE2D_DESC TextureDesc;
+    SharedTexture2D->GetDesc(&TextureDesc);
+    
+    // Создаём описание для RHI texture
+    FRHITextureCreateDesc CreateDesc = 
+        FRHITextureCreateDesc::Create2D(TEXT("CEFSharedTexture"))
+        .SetExtent(TextureDesc.Width, TextureDesc.Height)
+        .SetFormat(ConvertPixelFormat(TextureDesc.Format))
+        .SetNumMips(TextureDesc.MipLevels)
+        .SetNumSamples(TextureDesc.SampleDesc.Count)
+        .SetFlags(ETextureCreateFlags::Shared | ETextureCreateFlags::ShaderResource)
+        .SetInitialState(ERHIAccess::SRVMask);
+    
+    // Создаём RHI texture
+    FRHITexture2D* RHITexture = RHICreateTexture2DFromResource(
+        CreateDesc, 
+        SharedTexture2D
+    );
+    
+    return RHITexture;
+}
+
+UTexture2D* FCEFTextureImporter::CreateUTextureFromRHITexture(FRHITexture2D* RHITexture, 
+                                                             const FCEFTextureInfo& TextureInfo)
+{
+    if (!RHITexture)
+    {
+        return nullptr;
+    }
+    
+    // Создаём UTexture2D
+    UTexture2D* Texture = NewObject<UTexture2D>(
+        GetTransientPackage(), 
+        NAME_None, 
+        RF_Transient
+    );
+    
+    if (!Texture)
+    {
+        return nullptr;
+    }
+    
+    // Настраиваем параметры текстуры
+    Texture->SetPlatformData(nullptr);
+    Texture->SRGB = TextureInfo.bIsSRGB;
+    Texture->CompressionSettings = TextureCompressionSettings::TC_Default;
+    Texture->MipGenSettings = TextureMipGenSettings::TMGS_NoMipmaps;
+    Texture->Filter = TextureFilter::TF_Bilinear;
+    Texture->AddressX = TextureAddress::TA_Clamp;
+    Texture->AddressY = TextureAddress::TA_Clamp;
+    Texture->LODGroup = TEXTUREGROUP_UI;
+    
+    // Создаём resource для текстуры
+    Texture->Resource = new FTexture2DResource(RHITexture, TextureInfo.Width, TextureInfo.Height);
+    Texture->UpdateResource();
+    
+    return Texture;
+}
+
+UTexture2D* FCEFTextureImporter::ImportSharedTexture(const FCEFTextureInfo& TextureInfo)
+{
+    if (!IsSupported())
+    {
+        UE_LOG(LogTemp, Error, TEXT("Shared textures not supported"));
+        return nullptr;
+    }
+    
+    FScopeLock Lock(&TextureCacheCriticalSection);
+    
+    // Проверяем кэш
+    if (TWeakObjectPtr<UTexture2D>* CachedTexture = TextureCache.Find(TextureInfo.SharedHandle))
+    {
+        if (CachedTexture->IsValid())
+        {
+            return CachedTexture->Get();
+        }
+    }
+    
+    // Создаём новую текстуру
+    ENQUEUE_RENDER_COMMAND(CreateCEFTexture)(
+        [this, TextureInfo, &TextureCache = TextureCache](FRHICommandListImmediate& RHICmdList)
+        {
+            // Создаём RHI texture
+            FRHITexture2D* RHITexture = CreateRHITextureFromSharedHandle(TextureInfo);
+            if (!RHITexture)
+            {
+                return;
+            }
+            
+            // Создаём UTexture2D
+            UTexture2D* Texture = CreateUTextureFromRHITexture(RHITexture, TextureInfo);
+            
+            // Сохраняем в кэш
+            FScopeLock Lock(&TextureCacheCriticalSection);
+            TextureCache.Add(TextureInfo.SharedHandle, Texture);
+        }
+    );
+    
+    // Ждём завершения
+    FlushRenderingCommands();
+    
+    // Возвращаем текстуру из кэша
+    if (TWeakObjectPtr<UTexture2D>* TexturePtr = TextureCache.Find(TextureInfo.SharedHandle))
+    {
+        return TexturePtr->Get();
+    }
+    
+    return nullptr;
+}
+
+bool FCEFTextureImporter::UpdateSharedTexture(UTexture2D* Texture, const FCEFTextureInfo& TextureInfo)
+{
+    if (!Texture || !Texture->Resource)
+    {
+        return false;
+    }
+    
+    ENQUEUE_RENDER_COMMAND(UpdateCEFTexture)(
+        [this, Texture, TextureInfo](FRHICommandListImmediate& RHICmdList)
+        {
+            // Получаем текущий resource
+            FTexture2DResource* TextureResource = static_cast<FTexture2DResource*>(Texture->Resource);
+            
+            // Создаём новую RHI texture
+            FRHITexture2D* NewRHITexture = CreateRHITextureFromSharedHandle(TextureInfo);
+            if (!NewRHITexture)
+            {
+                return;
+            }
+            
+            // Обновляем resource
+            TextureResource->TextureRHI = NewRHITexture;
+            
+            // Обновляем resource в GPU
+            TextureResource->InitResource(RHICmdList);
+            
+            // Обновляем кэш
+            FScopeLock Lock(&TextureCacheCriticalSection);
+            TextureCache.Add(TextureInfo.SharedHandle, Texture);
+        }
+    );
+    
+    return true;
+}
+
+EPixelFormat FCEFTextureImporter::ConvertPixelFormat(DXGI_FORMAT DxgiFormat)
+{
+    switch (DxgiFormat)
+    {
+        case DXGI_FORMAT_B8G8R8A8_UNORM:    return PF_B8G8R8A8;
+        case DXGI_FORMAT_R8G8B8A8_UNORM:    return PF_R8G8B8A8;
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return PF_R8G8B8A8;
+        case DXGI_FORMAT_B8G8R8X8_UNORM:    return PF_B8G8R8A8; // Без альфа
+        case DXGI_FORMAT_R16G16B16A16_FLOAT: return PF_FloatRGBA;
+        case DXGI_FORMAT_R32G32B32A32_FLOAT: return PF_A32B32G32R32F;
+        default:                            return PF_B8G8R8A8;
+    }
+}
+ШАГ 3: IPC КЛИЕНТ ДЛЯ UE
+CEFIPCClient.h:
+cpp
+#pragma once
+
+#include "CoreMinimal.h"
+#include "HAL/Runnable.h"
+#include "HAL/ThreadSafeBool.h"
+#include "Containers/Queue.h"
+#include "Windows/WindowsHWrapper.h"
+
+// Структуры IPC (совместимые с CEF_RenderService)
+#pragma pack(push, 1)
+
+struct FIPCMessageHeader
+{
+    uint32 MessageId;
+    uint32 MessageType;
+    uint32 BrowserId;
+    uint32 DataSize;
+    uint64 Timestamp;
+};
+
+enum class EIPCMessageType : uint32
+{
+    // Команды
+    CMD_CREATE_BROWSER = 1,
+    CMD_LOAD_URL,
+    CMD_GET_FRAME_TEXTURE,
+    CMD_EXECUTE_JS,
+    CMD_RESIZE_BROWSER,
+    CMD_SHUTDOWN,
+    
+    // Ответы
+    RESPONSE_OK,
+    RESPONSE_ERROR,
+    RESPONSE_TEXTURE_HANDLE,
+    
+    // События
+    EVENT_FRAME_READY,
+    EVENT_LOAD_START,
+    EVENT_LOAD_FINISH
+};
+
+struct FTextureHandleResponse
+{
+    FIPCMessageHeader Header;
+    void* TextureHandle;    // HANDLE из CEF процесса
+    int32 Width;
+    int32 Height;
+    uint64 FrameId;
+    bool bHasAlpha;
+};
+
+#pragma pack(pop)
+
+// Класс IPC клиента для UE
+class FCEFIPCClient : public FRunnable
+{
+public:
+    FCEFIPCClient();
+    virtual ~FCEFIPCClient();
+    
+    // FRunnable interface
+    virtual uint32 Run() override;
+    virtual void Stop() override;
+    virtual void Exit() override;
+    
+    // Подключиться к CEF сервису
+    bool Connect(const FString& PipeName = TEXT("\\\\.\\pipe\\CEF_RenderService"));
+    void Disconnect();
+    
+    // Отправить команду
+    bool SendCreateBrowser(int32 BrowserId, int32 Width, int32 Height);
+    bool SendLoadURL(int32 BrowserId, const FString& URL);
+    bool SendGetFrameTexture(int32 BrowserId, FTextureHandleResponse& Response);
+    bool SendExecuteJS(int32 BrowserId, const FString& JavaScript);
+    
+    // Получить текстуру
+    UTexture2D* GetBrowserTexture(int32 BrowserId);
+    
+    // Callback для событий
+    DECLARE_DELEGATE_OneParam(FOnFrameReady, int32 /* BrowserId */);
+    FOnFrameReady OnFrameReady;
+    
+private:
+    // Внутренние методы
+    bool SendMessage(const void* Data, uint32 Size);
+    bool ReceiveMessage(TArray<uint8>& OutData);
+    bool WaitForResponse(uint32 MessageId, TArray<uint8>& OutResponse);
+    
+    // Поток
+    FRunnableThread* Thread;
+    FThreadSafeBool bRunning;
+    
+    // IPC
+    HANDLE PipeHandle;
+    FString CurrentPipeName;
+    
+    // Текстуры по браузерам
+    TMap<int32, UTexture2D*> BrowserTextures;
+    FCriticalSection TexturesCriticalSection;
+    
+    // Импортер текстур
+    TSharedPtr<FCEFTextureImporter> TextureImporter;
+};
+ШАГ 4: МЕНЕДЖЕР БРАУЗЕРОВ ДЛЯ UE
+CEFBrowserManager.h:
+cpp
+#pragma once
+
+#include "CoreMinimal.h"
+#include "UObject/NoExportTypes.h"
+#include "CEFIPCClient.h"
+#include "CEFTextureImporter.h"
+#include "CEFBrowserManager.generated.h"
+
+// UCLASS для Blueprint использования
+UCLASS(BlueprintType)
+class CEFREMOTERENDERER_API UCEFBrowserManager : public UObject
+{
+    GENERATED_BODY()
+    
+public:
+    UCEFBrowserManager();
+    virtual ~UCEFBrowserManager();
+    
+    // Blueprint функции
+    UFUNCTION(BlueprintCallable, Category = "CEF Browser")
+    bool Initialize(const FString& PipeName = TEXT("\\\\.\\pipe\\CEF_RenderService"));
+    
+    UFUNCTION(BlueprintCallable, Category = "CEF Browser")
+    bool CreateBrowser(int32 BrowserId, int32 Width = 1920, int32 Height = 1080);
+    
+    UFUNCTION(BlueprintCallable, Category = "CEF Browser")
+    bool LoadURL(int32 BrowserId, const FString& URL);
+    
+    UFUNCTION(BlueprintCallable, Category = "CEF Browser")
+    UTexture2D* GetBrowserTexture(int32 BrowserId);
+    
+    UFUNCTION(BlueprintCallable, Category = "CEF Browser")
+    bool ExecuteJavaScript(int32 BrowserId, const FString& JavaScript);
+    
+    UFUNCTION(BlueprintCallable, Category = "CEF Browser")
+    void Shutdown();
+    
+    // Blueprint события
+    DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnFrameReadyDelegate, int32, BrowserId);
+    
+    UPROPERTY(BlueprintAssignable, Category = "CEF Browser")
+    FOnFrameReadyDelegate OnFrameReady;
+    
+    UPROPERTY(BlueprintAssignable, Category = "CEF Browser")
+    FOnFrameReadyDelegate OnLoadStart;
+    
+    UPROPERTY(BlueprintAssignable, Category = "CEF Browser")
+    FOnFrameReadyDelegate OnLoadFinish;
+    
+private:
+    // Обработчики событий
+    void HandleFrameReady(int32 BrowserId);
+    void HandleLoadStart(int32 BrowserId);
+    void HandleLoadFinish(int32 BrowserId);
+    
+    // Получить обновлённую текстуру
+    void UpdateBrowserTexture(int32 BrowserId);
+    
+    // Компоненты
+    TSharedPtr<FCEFIPCClient> IPCClient;
+    TSharedPtr<FCEFTextureImporter> TextureImporter;
+    
+    // Состояние браузеров
+    TMap<int32, UTexture2D*> BrowserTextures;
+    TMap<int32, FCEFTextureInfo> TextureInfos;
+    
+    // Флаг инициализации
+    bool bInitialized;
+};
+ШАГ 5: WIDGET КОМПОНЕНТ ДЛЯ UMG
+CEFBrowserWidget.h:
+cpp
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Components/Widget.h"
+#include "CEFBrowserWidget.generated.h"
+
+UCLASS()
+class CEFREMOTERENDERER_API UCEFBrowserWidget : public UWidget
+{
+    GENERATED_BODY()
+    
+public:
+    UCEFBrowserWidget();
+    
+    // UWidget interface
+    virtual void SynchronizeProperties() override;
+    virtual void ReleaseSlateResources(bool bReleaseChildren) override;
+    
+    // Создание виджета
+    virtual TSharedRef<SWidget> RebuildWidget() override;
+    
+    // Blueprint функции
+    UFUNCTION(BlueprintCallable, Category = "CEF Browser")
+    void LoadURL(const FString& URL);
+    
+    UFUNCTION(BlueprintCallable, Category = "CEF Browser")
+    void ExecuteJavaScript(const FString& Script);
+    
+    UFUNCTION(BlueprintCallable, Category = "CEF Browser")
+    void Resize(int32 Width, int32 Height);
+    
+    // Свойства
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CEF Browser")
+    int32 BrowserId;
+    
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CEF Browser")
+    FString InitialURL;
+    
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CEF Browser")
+    int32 Width;
+    
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CEF Browser")
+    int32 Height;
+    
+protected:
+    // Обновление текстуры
+    void UpdateTexture();
+    
+    // Таймер для обновления
+    FTimerHandle UpdateTimerHandle;
+    
+    // Текущая текстура
+    UPROPERTY()
+    UTexture2D* CurrentTexture;
+    
+    // Менеджер браузеров
+    UPROPERTY()
+    UCEFBrowserManager* BrowserManager;
+    
+    // Slate brush для отображения
+    TSharedPtr<FSlateBrush> Brush;
+};
+CEFBrowserWidget.cpp (Slate часть):
+cpp
+#include "CEFBrowserWidget.h"
+#include "Slate/SlateBrushAsset.h"
+#include "Widgets/Images/SImage.h"
+#include "Widgets/Layout/SBox.h"
+
+TSharedRef<SWidget> UCEFBrowserWidget::RebuildWidget()
+{
+    // Создаём Slate Image для отображения текстуры
+    return SNew(SBox)
+        .WidthOverride(Width)
+        .HeightOverride(Height)
+        [
+            SNew(SImage)
+            .Image(Brush.Get())
+        ];
+}
+
+void UCEFBrowserWidget::UpdateTexture()
+{
+    if (BrowserManager && Brush.IsValid())
+    {
+        // Получаем текстуру от менеджера
+        UTexture2D* NewTexture = BrowserManager->GetBrowserTexture(BrowserId);
+        if (NewTexture && NewTexture != CurrentTexture)
+        {
+            CurrentTexture = NewTexture;
+            
+            // Обновляем brush
+            Brush->SetResourceObject(CurrentTexture);
+            
+            // Принудительно обновляем Slate
+            InvalidateLayoutAndVolatility();
+        }
+    }
+}
+ШАГ 6: МАТЕРИАЛ ДЛЯ 3D ОТОБРАЖЕНИЯ
+Blueprint Material Setup:
+Создайте Material с параметром Texture2D
+
+Назовите параметр "CEFTexture"
+
+Подключите к Base Color и/или Emissive Color
+
+C++ код для обновления материала:
+cpp
+// В вашем актёре или компоненте
+UCEFBrowserManager* BrowserManager;
+UMaterialInstanceDynamic* CEFMaterial;
+
+void AMyCEFActor::UpdateCEFMaterial()
+{
+    if (BrowserManager && CEFMaterial)
+    {
+        // Получаем текстуру
+        UTexture2D* Texture = BrowserManager->GetBrowserTexture(0);
+        if (Texture)
+        {
+            // Обновляем материал
+            CEFMaterial->SetTextureParameterValue(TEXT("CEFTexture"), Texture);
+        }
+    }
+}
+ШАГ 7: ИНИЦИАЛИЗАЦИЯ И ИСПОЛЬЗОВАНИЕ
+Blueprint использование:
+Добавьте CEFBrowserManager в ваш Blueprint
+
+Вызовите Initialize() при старте
+
+Используйте CreateBrowser() для создания браузера
+
+Вызовите LoadURL() для загрузки страницы
+
+Получите текстуру через GetBrowserTexture()
+
+C++ использование:
+cpp
+// В вашем GameMode или Actor
+#include "CEFBrowserManager.h"
+
+void AMyGameMode::BeginPlay()
+{
+    Super::BeginPlay();
+    
+    // Создаём менеджер
+    BrowserManager = NewObject<UCEFBrowserManager>();
+    
+    // Инициализируем
+    if (BrowserManager->Initialize())
+    {
+        // Создаём браузер
+        BrowserManager->CreateBrowser(0, 1920, 1080);
+        
+        // Загружаем страницу
+        BrowserManager->LoadURL(0, TEXT("https://example.com"));
+        
+        // Подписываемся на события
+        BrowserManager->OnFrameReady.AddDynamic(this, &AMyGameMode::HandleFrameReady);
+    }
+}
+
+void AMyGameMode::HandleFrameReady(int32 BrowserId)
+{
+    // Получаем текстуру
+    UTexture2D* Texture = BrowserManager->GetBrowserTexture(BrowserId);
+    
+    // Используем текстуру
+    if (Texture)
+    {
+        // Обновляем материал, UMG виджет и т.д.
+        UpdateMaterialWithTexture(Texture);
+    }
+}
+КРИТИЧЕСКИЕ МОМЕНТЫ:
+1. Синхронизация потоков:
+Все операции с текстурами должны быть в Game Thread или Render Thread
+
+Используйте ENQUEUE_RENDER_COMMAND для работы с RHI
+
+2. Освобождение ресурсов:
+cpp
+void UCEFBrowserManager::Shutdown()
+{
+    if (IPCClient.IsValid())
+    {
+        IPCClient->Disconnect();
+    }
+    
+    // Освобождаем текстуры
+    for (auto& Pair : BrowserTextures)
+    {
+        if (Pair.Value)
+        {
+            Pair.Value->ConditionalBeginDestroy();
+        }
+    }
+    BrowserTextures.Empty();
+}
+3. Обработка ошибок:
+cpp
+bool UCEFBrowserManager::Initialize(const FString& PipeName)
+{
+    if (bInitialized)
+    {
+        return true;
+    }
+    
+    // Проверяем поддержку shared textures
+    if (!FCEFTextureImporter::IsSupported())
+    {
+        UE_LOG(LogTemp, Error, TEXT("D3D11 shared textures not supported"));
+        return false;
+    }
+    
+    // Создаём компоненты
+    TextureImporter = MakeShared<FCEFTextureImporter>();
+    IPCClient = MakeShared<FCEFIPCClient>();
+    
+    // Подключаемся
+    if (!IPCClient->Connect(PipeName))
+    {
+        UE_LOG(LogTemp, Error, TEXT("Failed to connect to CEF Render Service"));
+        return false;
+    }
+    
+    // Подписываемся на события
+    IPCClient->OnFrameReady.BindUObject(this, &UCEFBrowserManager::HandleFrameReady);
+    
+    bInitialized = true;
+    return true;
+}
+ТЕСТИРОВАНИЕ:
+Запустите CEF_RenderService.exe
+
+Запустите UE5 редактор с плагином
+
+Создайте Blueprint с CEFBrowserWidget
+
+Настройте BrowserId и InitialURL
+
+Запустите PIE (Play In Editor)
+
+Вы должны видеть рендеринг HTML страницы
+
+ПРОБЛЕМЫ И РЕШЕНИЯ:
+Проблема	Решение
+Текстура чёрная	Проверьте HANDLE из CEF процесса, формат пикселей
+Утечка памяти	Используйте ConditionalBeginDestroy() для UTexture2D
+Медленное обновление	Используйте double buffering в CEF сервисе
+Ошибка OpenSharedResource	Проверьте права доступа и security attributes

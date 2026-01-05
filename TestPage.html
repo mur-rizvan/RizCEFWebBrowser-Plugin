@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>RizWebBrowser Test Page</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            width: 1024px;
+            height: 768px;
+            background-color: #0000FF; /* Синий фон */
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            overflow: hidden;
+        }
+
+        .container {
+            position: relative;
+            width: 600px;
+            height: 600px;
+        }
+
+        /* Квадрат, разделенный на 4 части */
+        .square {
+            position: absolute;
+            width: 600px;
+            height: 600px;
+            top: 0;
+            left: 0;
+        }
+
+        .square-part {
+            position: absolute;
+            width: 300px;
+            height: 300px;
+        }
+
+        .square-top-left {
+            top: 0;
+            left: 0;
+            background-color: #FF0000; /* Красный */
+        }
+
+        .square-top-right {
+            top: 0;
+            right: 0;
+            background-color: #00FF00; /* Зеленый */
+        }
+
+        .square-bottom-left {
+            bottom: 0;
+            left: 0;
+            background-color: #0000FF; /* Синий */
+        }
+
+        .square-bottom-right {
+            bottom: 0;
+            right: 0;
+            background-color: #000000; /* Черный */
+        }
+
+        /* Круг, разделенный на 8 частей */
+        .circle-container {
+            position: absolute;
+            width: 300px;
+            height: 300px;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            animation: rotate 4s linear infinite;
+        }
+
+        @keyframes rotate {
+            from {
+                transform: translate(-50%, -50%) rotate(0deg);
+            }
+            to {
+                transform: translate(-50%, -50%) rotate(360deg);
+            }
+        }
+
+        .circle {
+            width: 300px;
+            height: 300px;
+        }
+
+        /* Кнопки управления */
+        .controls {
+            position: absolute;
+            bottom: 20px;
+            left: 50%;
+            transform: translateX(-50%);
+            display: flex;
+            gap: 15px;
+            z-index: 100;
+        }
+
+        .control-button {
+            padding: 12px 24px;
+            font-size: 16px;
+            font-weight: bold;
+            color: white;
+            background-color: #333;
+            border: 2px solid #555;
+            border-radius: 8px;
+            cursor: pointer;
+            transition: all 0.2s;
+            font-family: Arial, sans-serif;
+        }
+
+        .control-button:hover {
+            background-color: #555;
+            border-color: #777;
+            transform: scale(1.05);
+        }
+
+        .control-button:active {
+            transform: scale(0.95);
+        }
+
+        .control-button.active {
+            background-color: #0066cc;
+            border-color: #0088ff;
+        }
+
+        /* FPS дисплей */
+        .fps-display {
+            position: absolute;
+            top: 20px;
+            right: 20px;
+            background-color: #000000;
+            color: #FFFFFF;
+            padding: 10px 15px;
+            border-radius: 5px;
+            font-family: 'Courier New', monospace;
+            font-size: 18px;
+            font-weight: bold;
+            z-index: 1000;
+            border: 2px solid #333;
+            min-width: 100px;
+            text-align: center;
+        }
+
+        .fps-label {
+            font-size: 12px;
+            color: #AAAAAA;
+            margin-bottom: 5px;
+        }
+
+        .fps-value {
+            font-size: 24px;
+            color: #FFFFFF;
+        }
+    </style>
+</head>
+<body>
+    <!-- FPS дисплей -->
+    <div class="fps-display">
+        <div class="fps-label">FPS</div>
+        <div class="fps-value" id="fpsValue">0</div>
+    </div>
+
+    <div class="container">
+        <!-- Квадрат, разделенный на 4 части -->
+        <div class="square">
+            <div class="square-part square-top-left"></div>
+            <div class="square-part square-top-right"></div>
+            <div class="square-part square-bottom-left"></div>
+            <div class="square-part square-bottom-right"></div>
+        </div>
+
+        <!-- Круг, разделенный на 8 частей, вращающийся -->
+        <div class="circle-container" id="circleContainer">
+            <svg class="circle" viewBox="0 0 300 300">
+                <!-- 8 сегментов круга, каждый 45 градусов (360/8 = 45) -->
+                <!-- Координаты рассчитаны: центр (150,150), радиус 150 -->
+                <!-- 0°: (300, 150), 45°: (256.07, 43.93), 90°: (150, 0), 135°: (43.93, 43.93), 180°: (0, 150), 225°: (43.93, 256.07), 270°: (150, 300), 315°: (256.07, 256.07) -->
+                <path d="M 150 150 L 300 150 A 150 150 0 0 1 256.07 43.93 Z" fill="#FF0000" /> <!-- Красный -->
+                <path d="M 150 150 L 256.07 43.93 A 150 150 0 0 1 150 0 Z" fill="#FF7F00" /> <!-- Оранжевый -->
+                <path d="M 150 150 L 150 0 A 150 150 0 0 1 43.93 43.93 Z" fill="#FFFF00" /> <!-- Желтый -->
+                <path d="M 150 150 L 43.93 43.93 A 150 150 0 0 1 0 150 Z" fill="#00FF00" /> <!-- Зеленый -->
+                <path d="M 150 150 L 0 150 A 150 150 0 0 1 43.93 256.07 Z" fill="#00FFFF" /> <!-- Голубой -->
+                <path d="M 150 150 L 43.93 256.07 A 150 150 0 0 1 150 300 Z" fill="#0000FF" /> <!-- Синий -->
+                <path d="M 150 150 L 150 300 A 150 150 0 0 1 256.07 256.07 Z" fill="#7F00FF" /> <!-- Фиолетовый -->
+                <path d="M 150 150 L 256.07 256.07 A 150 150 0 0 1 300 150 Z" fill="#808080" /> <!-- Серый -->
+            </svg>
+        </div>
+    </div>
+
+    <!-- Кнопки управления -->
+    <div class="controls">
+        <button class="control-button" id="btnStop">СТОП</button>
+        <button class="control-button" id="btnLeft">ВЛЕВО</button>
+        <button class="control-button" id="btnRight">ВПРАВО</button>
+    </div>
+
+    <script>
+        // Управление вращением
+        const circleContainer = document.getElementById('circleContainer');
+        const btnStop = document.getElementById('btnStop');
+        const btnLeft = document.getElementById('btnLeft');
+        const btnRight = document.getElementById('btnRight');
+        
+        let currentRotation = 0;
+        let rotationSpeed = 0; // 0 = стоп, >0 = вправо, <0 = влево
+        let lastTime = performance.now();
+        let animationFrameId = null;
+
+        function updateRotation(currentTime) {
+            if (rotationSpeed !== 0) {
+                const deltaTime = (currentTime - lastTime) / 1000; // в секундах
+                currentRotation += rotationSpeed * deltaTime * 90; // 90 градусов в секунду
+                
+                // Нормализация угла
+                currentRotation = currentRotation % 360;
+                
+                circleContainer.style.transform = `translate(-50%, -50%) rotate(${currentRotation}deg)`;
+            }
+            lastTime = currentTime;
+            animationFrameId = requestAnimationFrame(updateRotation);
+        }
+
+        function startRotation(direction) {
+            if (animationFrameId === null) {
+                lastTime = performance.now();
+                animationFrameId = requestAnimationFrame(updateRotation);
+            }
+            rotationSpeed = direction; // 1 для вправо, -1 для влево
+        }
+
+        function stopRotation() {
+            rotationSpeed = 0;
+        }
+
+        btnStop.addEventListener('click', () => {
+            stopRotation();
+            btnStop.classList.add('active');
+            btnLeft.classList.remove('active');
+            btnRight.classList.remove('active');
+        });
+
+        btnLeft.addEventListener('click', () => {
+            startRotation(-1);
+            btnStop.classList.remove('active');
+            btnLeft.classList.add('active');
+            btnRight.classList.remove('active');
+        });
+
+        btnRight.addEventListener('click', () => {
+            startRotation(1);
+            btnStop.classList.remove('active');
+            btnLeft.classList.remove('active');
+            btnRight.classList.add('active');
+        });
+
+        // Подсчет FPS
+        const fpsValue = document.getElementById('fpsValue');
+        let fps = 0;
+        let frameCount = 0;
+        let lastFpsUpdate = performance.now();
+        const fpsUpdateInterval = 500; // Обновлять FPS каждые 500мс
+
+        function updateFPS() {
+            frameCount++;
+            const currentTime = performance.now();
+            
+            if (currentTime - lastFpsUpdate >= fpsUpdateInterval) {
+                fps = Math.round((frameCount * 1000) / (currentTime - lastFpsUpdate));
+                fpsValue.textContent = fps;
+                frameCount = 0;
+                lastFpsUpdate = currentTime;
+            }
+            
+            requestAnimationFrame(updateFPS);
+        }
+
+        // Запуск подсчета FPS
+        requestAnimationFrame(updateFPS);
+        
+        // Запуск вращения по умолчанию вправо
+        startRotation(1);
+        btnRight.classList.add('active');
+    </script>
+</body>
+</html>
+

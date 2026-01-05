@@ -1,0 +1,38 @@
+# Build outputs
+Binaries/
+Intermediate/
+*.dll
+*.pdb
+*.lib
+*.obj
+*.exp
+
+# Visual Studio
+.vs/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# Unreal Engine generated files
+*.uasset
+*.umap
+DerivedDataCache/
+Saved/
+.idea/
+
+# Temporary files
+*.tmp
+*.temp
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Backup files
+*.rar
+*.zip
+*.backup
+*_BACKUP_*
+
